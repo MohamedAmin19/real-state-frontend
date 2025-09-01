@@ -1,17 +1,17 @@
-// src/pages/LoginPage.js
 import React, { useState, useEffect } from "react";
 import { useAuth } from "../context/AuthContext";
 import { useNavigate } from "react-router-dom";
+import { useLoading } from "../context/LoadingContext";
 
 export default function LoginPage() {
   const { user, loginEmail, registerEmail } = useAuth();
+  const { runWithLoading } = useLoading();
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [err, setErr] = useState("");
   const nav = useNavigate();
 
-  // ✅ If already logged in, redirect to "/"
   useEffect(() => {
     if (user) {
       nav("/", { replace: true });
@@ -21,16 +21,19 @@ export default function LoginPage() {
   async function handleSubmit(e) {
     e.preventDefault();
     setErr("");
-    try {
-      if (mode === "login") {
-        await loginEmail(email, password);
-      } else {
-        await registerEmail(email, password);
+
+    await runWithLoading(async () => {
+      try {
+        if (mode === "login") {
+          await loginEmail(email, password);
+        } else {
+          await registerEmail(email, password);
+        }
+        nav("/", { replace: true });
+      } catch (e) {
+        setErr(e.message || "Something went wrong");
       }
-      nav("/", { replace: true }); // ✅ redirect after success
-    } catch (e) {
-      setErr(e.message || "Something went wrong");
-    }
+    });
   }
 
   return (
@@ -59,12 +62,7 @@ export default function LoginPage() {
         <button
           type="button"
           onClick={() => setMode(mode === "login" ? "register" : "login")}
-          style={{
-            background:"none",
-            border:"none",
-            color:"#1976d2",
-            cursor:"pointer",
-          }}
+          style={{ background:"none", border:"none", color:"#1976d2", cursor:"pointer" }}
         >
           {mode === "login" ? "Register" : "Login"}
         </button>
