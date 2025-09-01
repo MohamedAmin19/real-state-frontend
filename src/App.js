@@ -1,14 +1,8 @@
-// src/App.js
-import React from "react";
 import { BrowserRouter as Router, Route, Routes } from "react-router-dom";
-
-// 3D views
 import MapView from "./components/MapView";
 import CompoundView from "./components/CompoundView";
 import FloorView from "./components/FloorView";
 import BuildingView from "./components/BuildingView";
-
-// Auth & pages
 import AuthProvider from "./context/AuthContext";
 import ProtectedRoute from "./components/ProtectedRoute";
 import LoginPage from "./pages/LoginPage";

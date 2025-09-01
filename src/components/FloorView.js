@@ -1,4 +1,3 @@
-// src/components/FloorView.js
 import React, { useEffect, useRef } from "react";
 import { useLocation } from "react-router-dom";
 import * as THREE from "three";
@@ -15,7 +14,7 @@ export default function FloorView() {
   const modelUrl = state?.modelUrl || "/floor.glb";
 
   useEffect(() => {
-    console.log("🏢 FloorView loading model:", modelUrl);
+    console.log("FloorView loading model:", modelUrl);
 
     const el = mountRef.current;
     if (!el) return;
@@ -46,7 +45,7 @@ export default function FloorView() {
     loader.load(
       modelUrl,
       (gltf) => {
-        console.log("✅ Floor GLB loaded:", modelUrl);
+        console.log("Floor GLB loaded:", modelUrl);
         const model = gltf.scene;
         scene.add(model);
 
@@ -64,7 +63,7 @@ export default function FloorView() {
         controls.update();
       },
       undefined,
-      (err) => console.error("❌ floor GLB load error:", err)
+      (err) => console.error("floor GLB load error:", err)
     );
 
     let raf;

@@ -1,4 +1,3 @@
-// src/components/MapView.js
 import { useNavigate } from "react-router-dom";
 
 const MapView = () => {
@@ -14,7 +13,7 @@ const MapView = () => {
         {buildings.map((b) => (
           <div
             key={b.id}
-            onClick={() => navigate("/compound")} // ← no state needed
+            onClick={() => navigate("/compound")}
             style={{
               position: "absolute",
               top: `${b.y}%`,

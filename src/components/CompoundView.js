@@ -1,4 +1,3 @@
-// src/components/CompoundView.js
 import { useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import * as THREE from "three";

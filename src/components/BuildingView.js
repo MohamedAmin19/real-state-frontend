@@ -1,4 +1,3 @@
-// src/components/BuildingView.js
 import React, { useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import * as THREE from "three";
@@ -25,7 +24,7 @@ const BuildingView = () => {
     const container = mountRef.current;
     if (!container) return;
 
-    console.log("🧱 BuildingView loading model:", modelUrl);
+    console.log("BuildingView loading model:", modelUrl);
 
     // Scene
     const scene = new THREE.Scene();
@@ -63,7 +62,7 @@ const BuildingView = () => {
     loader.load(
       modelUrl,
       (gltf) => {
-        console.log("✅ Building GLB loaded:", modelUrl);
+        console.log("Building GLB loaded:", modelUrl);
         const model = gltf.scene;
         scene.add(model);
         modelRef.current = model;
@@ -82,7 +81,7 @@ const BuildingView = () => {
         controls.update();
       },
       undefined,
-      (err) => console.error("❌ Building GLB load error:", err)
+      (err) => console.error("Building GLB load error:", err)
     );
 
     // ----- Picking (Door_Floor_01, Door_Floor_02, allow suffixes/children)
@@ -131,9 +130,9 @@ const BuildingView = () => {
       if (!hits.length) return;
 
       for (const h of hits) {
-        console.log("🖱️ hit object:", h.object.name);
+        console.log("hit object:", h.object.name);
         const floorId = resolveFloorFromHit(h.object);
-        console.log("↳ resolved floorId:", floorId);
+        console.log("resolved floorId:", floorId);
         if (floorId) {
           const floorUrl = floorModelMap[floorId];
           console.log("↳ floorUrl:", floorUrl);
@@ -141,7 +140,7 @@ const BuildingView = () => {
             console.log("➡️ navigating to /floor with:", { modelUrl: floorUrl, name: floorId });
             navigate("/floor", { state: { modelUrl: floorUrl, name: floorId } });
           } else {
-            console.warn("⚠️ No floorModelMap entry for", floorId);
+            console.warn("No floorModelMap entry for", floorId);
           }
           break;
         }
