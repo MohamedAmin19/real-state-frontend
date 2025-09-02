@@ -1,9 +1,59 @@
+// src/components/BuildingView.js
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import TooltipLabel, { TooltipLayer } from "./TooltipLabel";
+
+// 🔐 Firebase Auth context (you already use this in LoginPage.js)
+import { useAuth } from "../context/AuthContext";
+
+// ===== Backend API helper (inline for simplicity) =====
+const API_BASE = process.env.REACT_APP_API_BASE || "http://localhost:8080/api";
+
+async function getIdTokenOrThrow(user) {
+  if (!user) throw new Error("Not signed in");
+  return user.getIdToken();
+}
+
+async function authFetch(user, path, options = {}) {
+  const token = await getIdTokenOrThrow(user);
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res;
+}
+
+async function apiListFloors(user, buildingId) {
+  const res = await authFetch(user, `/reservations/${buildingId}/floors`);
+  return res.json(); // expected: { Floor_01: {...}, Floor_02: {...} }
+}
+
+async function apiReserveFloor(user, buildingId, floorId, holdMinutes = 15) {
+  await authFetch(
+    user,
+    `/reservations/${buildingId}/floors/${floorId}/reserve?holdMinutes=${holdMinutes}`,
+    { method: "PUT" }
+  );
+}
+
+async function apiReleaseFloor(user, buildingId, floorId) {
+  await authFetch(
+    user,
+    `/reservations/${buildingId}/floors/${floorId}/release`,
+    { method: "PUT" }
+  );
+}
 
 // Map floor id -> GLB (for FloorView routing)
 const floorModelMap = {
@@ -20,15 +70,17 @@ const colors = {
 };
 
 const BuildingView = () => {
+  const { user } = useAuth();
+
   const mountRef = useRef(null);
   const cameraRef = useRef(null);
   const rendererRef = useRef(null);
   const modelRef = useRef(null);
 
-  // reserving
+  // live reservation state (from backend)
   const reservedFloorsRef = useRef(new Set());
   const originalMatsRef = useRef(new Map());
-  const helpersRef = useRef({});
+  const helpersRef = useRef({}); // { paintReservedState, _lastPaintSig }
 
   // tooltip labels
   const labelItemsRef = useRef([]); // [{ id, floorId, anchorWorld, ref }]
@@ -50,6 +102,13 @@ const BuildingView = () => {
   const navigate = useNavigate();
   const { state } = useLocation();
   const modelUrl = state?.modelUrl || "/modern_building.glb";
+
+  // Compute a stable buildingId
+  const buildingId = useMemo(() => {
+    if (state?.name) return String(state.name);
+    const file = (modelUrl.split("/").pop() || "").replace(/\.(glb|gltf)$/i, "");
+    return (file || "building").toLowerCase();
+  }, [state, modelUrl]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -112,12 +171,12 @@ const BuildingView = () => {
         controls.update();
 
         // ===== Build floor tooltips (world-space anchors) =====
-        const doorRegex = /^Door[_\-\s]?Floor[_\-\s]?(\d+)/i;
+        const doorRegexForLabel = /^Door[_\-\s]?Floor[_\-\s]?(\d+)/i;
         const floorFromAnyName = (name) => {
           if (!name) return null;
           let m = name.match(/^Floor[_\-\s]?(\d+)/i);
           if (m) return `Floor_${m[1].padStart(2, "0")}`;
-          m = name.match(doorRegex);
+          m = name.match(doorRegexForLabel);
           if (m) return `Floor_${m[1].padStart(2, "0")}`;
           return null;
         };
@@ -131,7 +190,7 @@ const BuildingView = () => {
           // climb to door parent first, else own name
           let cur = o;
           while (cur && cur !== model) {
-            const m = (cur.name || "").match(doorRegex);
+            const m = (cur.name || "").match(doorRegexForLabel);
             if (m) {
               id = `Floor_${m[1].padStart(2, "0")}`;
               break;
@@ -163,177 +222,249 @@ const BuildingView = () => {
 
         labelItemsRef.current = labels;
         setLabelItems(labels);
+
+        // ----- Reservation helpers (tinting) -----
+        const doorRegex = /^Door[_\-\s]?Floor[_\-\s]?(\d+)(?:[._\-\s].*)?$/i;
+        const extractFloorId = (name) => {
+          const m = (name || "").match(doorRegex);
+          return m ? `Floor_${m[1].padStart(2, "0")}` : null;
+        };
+        const floorFromNameLoose = (name) => {
+          const m = (name || "").match(/^Floor[_\-\s]?(\d+)/i);
+          return m ? `Floor_${m[1].padStart(2, "0")}` : null;
+        };
+
+        function nodesForFloor(floorId) {
+          const out = [];
+          if (!modelRef.current) return out;
+          modelRef.current.traverse((o) => {
+            if (!o.isMesh) return;
+            let cur = o;
+            while (cur && cur !== modelRef.current) {
+              const id = extractFloorId(cur.name) || floorFromNameLoose(cur.name);
+              if (id === floorId) {
+                out.push(o);
+                break;
+              }
+              cur = cur.parent;
+            }
+          });
+          return out;
+        }
+
+        function paintReservedState() {
+          const reserved = reservedFloorsRef.current;
+          const sig = Array.from(reserved).sort().join("|");
+          if (helpersRef.current._lastPaintSig === sig) return; // no changes
+
+          // restore previous tints
+          originalMatsRef.current.forEach((mat, mesh) => {
+            if (mesh) mesh.material = mat;
+          });
+          originalMatsRef.current.clear();
+
+          // apply new tints
+          reserved.forEach((floorId) => {
+            const targets = nodesForFloor(floorId);
+            targets.forEach((mesh) => {
+              if (!originalMatsRef.current.has(mesh)) {
+                originalMatsRef.current.set(mesh, mesh.material);
+              }
+              const base = Array.isArray(mesh.material)
+                ? mesh.material[0]
+                : mesh.material;
+              const mat = base.clone();
+              if ("emissive" in mat) mat.emissive = new THREE.Color("#2ecc71");
+              mat.color = new THREE.Color("#6ee7b7");
+              mat.transparent = true;
+              mat.opacity = 0.8;
+              mesh.material = mat;
+              mesh.renderOrder = 2;
+            });
+          });
+
+          helpersRef.current._lastPaintSig = sig;
+        }
+
+        helpersRef.current.paintReservedState = paintReservedState;
+
+        // ----- Click a floor -> route to FloorView -----
+        const raycaster = new THREE.Raycaster();
+        const pointer = new THREE.Vector2();
+        const setPointer = (e) => {
+          const rect = renderer.domElement.getBoundingClientRect();
+          pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        };
+
+        const onPointerDown = (e) => {
+          if (!modelRef.current) return;
+          setPointer(e);
+          raycaster.setFromCamera(pointer, cameraRef.current);
+          const hits = raycaster.intersectObject(modelRef.current, true);
+          if (!hits.length) return;
+
+          for (const h of hits) {
+            let cur = h.object;
+            let floorId = null;
+            while (cur && cur !== modelRef.current) {
+              floorId = extractFloorId(cur.name) || floorFromNameLoose(cur.name);
+              if (floorId) break;
+              cur = cur.parent;
+            }
+            if (floorId) {
+              const url = floorModelMap[floorId];
+              if (url)
+                navigate("/floor", { state: { modelUrl: url, name: floorId } });
+              break;
+            }
+          }
+        };
+
+        renderer.domElement.addEventListener("pointerdown", onPointerDown);
+
+        // ----- Animate + update tooltip positions -----
+        let raf;
+        const tmp = new THREE.Vector3();
+        const tick = () => {
+          raf = requestAnimationFrame(tick);
+          controls.update();
+          renderer.render(scene, camera);
+
+          const w = renderer.domElement.clientWidth;
+          const h = renderer.domElement.clientHeight;
+
+          labelItemsRef.current.forEach((lbl) => {
+            const ref = lbl.ref?.current;
+            if (!ref) return;
+            tmp.copy(lbl.anchorWorld).project(camera);
+            const x = (tmp.x * 0.5 + 0.5) * w;
+            const y = (-tmp.y * 0.5 + 0.5) * h;
+            const visible = tmp.z < 1 && tmp.z > -1;
+            ref.setScreenPosition(x, y, visible);
+          });
+
+          // paint reserved floors if changed
+          helpersRef.current.paintReservedState?.();
+        };
+        tick();
+
+        // Resize
+        const onResize = () => {
+          const w = container.clientWidth;
+          const h = container.clientHeight;
+          renderer.setSize(w, h);
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+        };
+        window.addEventListener("resize", onResize);
+
+        // Cleanup
+        return () => {
+          window.removeEventListener("resize", onResize);
+          renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+          cancelAnimationFrame(raf);
+          controls.dispose();
+          renderer.dispose();
+          renderer.domElement?.remove();
+          // restore any materials
+          originalMatsRef.current.forEach((mat, mesh) => {
+            if (mesh) mesh.material = mat;
+          });
+          originalMatsRef.current.clear();
+          reservedFloorsRef.current.clear();
+          helpersRef.current = {};
+          labelItemsRef.current = [];
+          setLabelItems([]);
+          modelRef.current = null;
+        };
       },
       undefined,
       (err) => console.error("Building GLB load error:", err)
     );
-
-    // ----- Reservation helpers -----
-    const doorRegex = /^Door[_\-\s]?Floor[_\-\s]?(\d+)(?:[._\-\s].*)?$/i;
-    const extractFloorId = (name) => {
-      const m = (name || "").match(doorRegex);
-      return m ? `Floor_${m[1].padStart(2, "0")}` : null;
-    };
-    const floorFromNameLoose = (name) => {
-      const m = (name || "").match(/^Floor[_\-\s]?(\d+)/i);
-      return m ? `Floor_${m[1].padStart(2, "0")}` : null;
-    };
-
-    function nodesForFloor(floorId) {
-      const out = [];
-      if (!modelRef.current) return out;
-      modelRef.current.traverse((o) => {
-        if (!o.isMesh) return;
-        let cur = o;
-        while (cur && cur !== modelRef.current) {
-          const id =
-            extractFloorId(cur.name) || floorFromNameLoose(cur.name);
-          if (id === floorId) {
-            out.push(o);
-            break;
-          }
-          cur = cur.parent;
-        }
-      });
-      return out;
-    }
-
-    function reserveFloor(floorId, on = true) {
-      const reserved = reservedFloorsRef.current;
-      if (on) {
-        if (reserved.has(floorId)) return;
-        const targets = nodesForFloor(floorId);
-        targets.forEach((mesh) => {
-          if (!originalMatsRef.current.has(mesh)) {
-            originalMatsRef.current.set(mesh, mesh.material);
-          }
-          const base = Array.isArray(mesh.material)
-            ? mesh.material[0]
-            : mesh.material;
-          const mat = base.clone();
-          if ("emissive" in mat) mat.emissive = new THREE.Color("#2ecc71");
-          mat.color = new THREE.Color("#6ee7b7");
-          mat.transparent = true;
-          mat.opacity = 0.8;
-          mesh.material = mat;
-          mesh.renderOrder = 2;
-        });
-        reserved.add(floorId);
-      } else {
-        if (!reserved.has(floorId)) return;
-        nodesForFloor(floorId).forEach((mesh) => {
-          const orig = originalMatsRef.current.get(mesh);
-          if (orig) {
-            mesh.material = orig;
-            originalMatsRef.current.delete(mesh);
-          }
-        });
-        reserved.delete(floorId);
-      }
-    }
-    helpersRef.current.reserveFloor = reserveFloor;
-
-    // ----- Click a floor -> route to FloorView -----
-    const raycaster = new THREE.Raycaster();
-    const pointer = new THREE.Vector2();
-    const setPointer = (e) => {
-      const rect = renderer.domElement.getBoundingClientRect();
-      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-    };
-
-    const onPointerDown = (e) => {
-      if (!modelRef.current) return;
-      setPointer(e);
-      raycaster.setFromCamera(pointer, cameraRef.current);
-      const hits = raycaster.intersectObject(modelRef.current, true);
-      if (!hits.length) return;
-
-      for (const h of hits) {
-        let cur = h.object;
-        let floorId = null;
-        while (cur && cur !== modelRef.current) {
-          floorId =
-            extractFloorId(cur.name) || floorFromNameLoose(cur.name);
-          if (floorId) break;
-          cur = cur.parent;
-        }
-        if (floorId) {
-          const url = floorModelMap[floorId];
-          if (url) navigate("/floor", { state: { modelUrl: url, name: floorId } });
-          break;
-        }
-      }
-    };
-
-    renderer.domElement.addEventListener("pointerdown", onPointerDown);
-
-    // ----- Animate + update tooltip positions -----
-    let raf;
-    const tmp = new THREE.Vector3();
-    const tick = () => {
-      raf = requestAnimationFrame(tick);
-      controls.update();
-      renderer.render(scene, camera);
-
-      const w = renderer.domElement.clientWidth;
-      const h = renderer.domElement.clientHeight;
-
-      labelItemsRef.current.forEach((lbl) => {
-        const ref = lbl.ref?.current;
-        if (!ref) return;
-        tmp.copy(lbl.anchorWorld).project(camera);
-        const x = (tmp.x * 0.5 + 0.5) * w;
-        const y = (-tmp.y * 0.5 + 0.5) * h;
-        const visible = tmp.z < 1 && tmp.z > -1;
-        ref.setScreenPosition(x, y, visible);
-      });
-    };
-    tick();
-
-    // Resize
-    const onResize = () => {
-      const w = container.clientWidth;
-      const h = container.clientHeight;
-      renderer.setSize(w, h);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-    };
-    window.addEventListener("resize", onResize);
-
-    // Cleanup
-    return () => {
-      window.removeEventListener("resize", onResize);
-      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
-      cancelAnimationFrame(raf);
-      controls.dispose();
-      renderer.dispose();
-      renderer.domElement?.remove();
-      // restore any materials
-      originalMatsRef.current.forEach((mat, mesh) => {
-        if (mesh) mesh.material = mat;
-      });
-      originalMatsRef.current.clear();
-      reservedFloorsRef.current.clear();
-      helpersRef.current = {};
-      labelItemsRef.current = [];
-      setLabelItems([]);
-      modelRef.current = null;
-    };
   }, [modelUrl, navigate]);
+
+  // ===== Poll backend for live reservation state =====
+  useEffect(() => {
+    let cancelled = false;
+    let timer = null;
+
+    async function tick() {
+      try {
+        if (!user) return; // not signed in → skip
+        const data = await apiListFloors(user, buildingId);
+        // compute reserved set
+        const now = new Date();
+        const next = new Set();
+        Object.entries(data || {}).forEach(([id, doc]) => {
+          const status = doc?.status;
+          let expiresAt = doc?.expiresAt;
+          let expired = false;
+
+          // accept either Firestore Timestamp-like {seconds} or ISO string
+          if (expiresAt) {
+            if (typeof expiresAt === "string") {
+              expired = new Date(expiresAt) < now;
+            } else if (
+              typeof expiresAt === "object" &&
+              typeof expiresAt.seconds === "number"
+            ) {
+              expired = new Date(expiresAt.seconds * 1000) < now;
+            }
+          }
+          if (status === "reserved" && !expired) next.add(id);
+        });
+        reservedFloorsRef.current = next;
+        // force repaint next frame
+        helpersRef.current._lastPaintSig = undefined;
+      } catch (e) {
+        console.error("listFloors failed:", e.message || e);
+      } finally {
+        if (!cancelled) {
+          timer = setTimeout(tick, 3000); // poll every 3s
+        }
+      }
+    }
+
+    tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [buildingId, user]);
 
   // ===== UI handlers =====
   const handleSelectFloor = (e) => setSelectedFloor(e.target.value);
-  const handleReserve = () => {
-    if (!selectedFloor) return;
-    helpersRef.current.reserveFloor?.(selectedFloor, true);
+
+  const handleReserve = async () => {
+    if (!selectedFloor || !user) return;
+    try {
+      await apiReserveFloor(user, buildingId, selectedFloor, 15);
+      // Optimistic: mark reserved immediately; polling will confirm
+      const set = new Set(reservedFloorsRef.current);
+      set.add(selectedFloor);
+      reservedFloorsRef.current = set;
+      helpersRef.current._lastPaintSig = undefined;
+    } catch (e) {
+      alert(e.message || "Failed to reserve.");
+    }
   };
-  const handleUnreserve = () => {
-    if (!selectedFloor) return;
-    helpersRef.current.reserveFloor?.(selectedFloor, false);
+
+  const handleUnreserve = async () => {
+    if (!selectedFloor || !user) return;
+    try {
+      await apiReleaseFloor(user, buildingId, selectedFloor);
+      const set = new Set(reservedFloorsRef.current);
+      set.delete(selectedFloor);
+      reservedFloorsRef.current = set;
+      helpersRef.current._lastPaintSig = undefined;
+    } catch (e) {
+      alert(e.message || "Failed to unreserve.");
+    }
   };
+
   const isSelectedReserved =
-    selectedFloor && reservedFloorsRef.current.has(selectedFloor);
+    !!selectedFloor && reservedFloorsRef.current.has(selectedFloor);
 
   return (
     <div style={{ width: "100vw", height: "100vh", position: "relative", overflow: "hidden" }}>
@@ -444,25 +575,29 @@ const BuildingView = () => {
           <div style={{ display: "flex", gap: 8 }}>
             <button
               onClick={handleReserve}
-              disabled={!selectedFloor || isSelectedReserved}
+              disabled={!user || !selectedFloor || isSelectedReserved}
               style={{
                 flex: 1,
-                background: isSelectedReserved ? "#9CA3AF" : colors.green,
+                background: !user || isSelectedReserved ? "#9CA3AF" : colors.green,
                 color: "white",
                 border: "none",
                 padding: "10px 12px",
                 borderRadius: 8,
                 fontWeight: 600,
                 cursor:
-                  !selectedFloor || isSelectedReserved ? "not-allowed" : "pointer",
-                opacity: !selectedFloor || isSelectedReserved ? 0.7 : 1,
+                  !user || !selectedFloor || isSelectedReserved
+                    ? "not-allowed"
+                    : "pointer",
+                opacity:
+                  !user || !selectedFloor || isSelectedReserved ? 0.7 : 1,
               }}
+              title={!user ? "Login required" : ""}
             >
               Reserve
             </button>
             <button
               onClick={handleUnreserve}
-              disabled={!selectedFloor || !isSelectedReserved}
+              disabled={!user || !selectedFloor || !isSelectedReserved}
               style={{
                 flex: 1,
                 background: !isSelectedReserved ? "#9CA3AF" : "#b91c1c",
@@ -472,9 +607,13 @@ const BuildingView = () => {
                 borderRadius: 8,
                 fontWeight: 600,
                 cursor:
-                  !selectedFloor || !isSelectedReserved ? "not-allowed" : "pointer",
-                opacity: !selectedFloor || !isSelectedReserved ? 0.7 : 1,
+                  !user || !selectedFloor || !isSelectedReserved
+                    ? "not-allowed"
+                    : "pointer",
+                opacity:
+                  !user || !selectedFloor || !isSelectedReserved ? 0.7 : 1,
               }}
+              title={!user ? "Login required" : ""}
             >
               Unreserve
             </button>
