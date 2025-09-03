@@ -27,10 +27,27 @@ async function authFetch(user, path, options = {}) {
       Authorization: `Bearer ${token}`,
     },
   });
+
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    const ct = res.headers.get("content-type") || "";
+    let code = "HTTP_ERROR";
+    let message = `HTTP ${res.status}`;
+    try {
+      if (ct.includes("application/json")) {
+        const data = await res.json();
+        if (typeof data?.message === "string") message = data.message;
+        if (typeof data?.code === "string") code = data.code;
+      } else {
+        const txt = await res.text();
+        if (txt) message = txt;
+      }
+    } catch {}
+    const err = new Error(message);
+    err.status = res.status;
+    err.code = code;
+    throw err;
   }
+
   return res;
 }
 
@@ -79,8 +96,13 @@ const BuildingView = () => {
 
   // live reservation state (from backend)
   const reservedFloorsRef = useRef(new Set());
+  const floorDocsRef = useRef({}); // id -> { status, reservedBy, reservedByEmail, ... }
   const originalMatsRef = useRef(new Map());
   const helpersRef = useRef({}); // { paintReservedState, _lastPaintSig }
+
+  // tiny pieces of state to force React re-render
+  const [reservedSig, setReservedSig] = useState("");
+  const [floorsTick, setFloorsTick] = useState(0); // re-render panel text when docs update
 
   // tooltip labels
   const labelItemsRef = useRef([]); // [{ id, floorId, anchorWorld, ref }]
@@ -109,6 +131,26 @@ const BuildingView = () => {
     const file = (modelUrl.split("/").pop() || "").replace(/\.(glb|gltf)$/i, "");
     return (file || "building").toLowerCase();
   }, [state, modelUrl]);
+
+  // label helpers
+  function shortUid(uid) {
+    if (!uid) return "unknown";
+    return uid.length > 10 ? `${uid.slice(0, 6)}…` : uid;
+  }
+  function whoLabel(doc) {
+    if (!doc) return "";
+    if (doc.reservedByEmail) return doc.reservedByEmail;
+    if (doc.reservedBy && user?.uid && doc.reservedBy === user.uid && user.email)
+      return user.email;
+    return doc.reservedBy ? shortUid(doc.reservedBy) : "unknown";
+  }
+
+  // unify how we apply reservation set (and force repaint/rerender)
+  function applyReservedSet(nextSet) {
+    reservedFloorsRef.current = new Set(nextSet);
+    helpersRef.current._lastPaintSig = undefined; // force Three repaint
+    setReservedSig(Array.from(nextSet).sort().join("|")); // trigger React re-render for dropdown marks
+  }
 
   useEffect(() => {
     const container = mountRef.current;
@@ -373,6 +415,7 @@ const BuildingView = () => {
           });
           originalMatsRef.current.clear();
           reservedFloorsRef.current.clear();
+          floorDocsRef.current = {};
           helpersRef.current = {};
           labelItemsRef.current = [];
           setLabelItems([]);
@@ -389,48 +432,38 @@ const BuildingView = () => {
     let cancelled = false;
     let timer = null;
 
-    async function tick() {
+    async function pollOnce() {
       try {
         if (!user) return; // not signed in → skip
         const data = await apiListFloors(user, buildingId);
-        // compute reserved set
-        const now = new Date();
+
+        // store full docs for UI
+        floorDocsRef.current = data || {};
+        setFloorsTick((t) => t + 1); // ensure panel text updates
+
+        // compute reserved set (ignore expiration handling here if backend cleans up)
         const next = new Set();
         Object.entries(data || {}).forEach(([id, doc]) => {
-          const status = doc?.status;
-          let expiresAt = doc?.expiresAt;
-          let expired = false;
-
-          // accept either Firestore Timestamp-like {seconds} or ISO string
-          if (expiresAt) {
-            if (typeof expiresAt === "string") {
-              expired = new Date(expiresAt) < now;
-            } else if (
-              typeof expiresAt === "object" &&
-              typeof expiresAt.seconds === "number"
-            ) {
-              expired = new Date(expiresAt.seconds * 1000) < now;
-            }
-          }
-          if (status === "reserved" && !expired) next.add(id);
+          if (doc?.status === "reserved") next.add(id);
         });
-        reservedFloorsRef.current = next;
-        // force repaint next frame
-        helpersRef.current._lastPaintSig = undefined;
+
+        // repaint + rerender dropdown
+        applyReservedSet(next);
       } catch (e) {
         console.error("listFloors failed:", e.message || e);
       } finally {
         if (!cancelled) {
-          timer = setTimeout(tick, 3000); // poll every 3s
+          timer = setTimeout(pollOnce, 3000); // poll every 3s
         }
       }
     }
 
-    tick();
+    pollOnce();
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buildingId, user]);
 
   // ===== UI handlers =====
@@ -440,13 +473,31 @@ const BuildingView = () => {
     if (!selectedFloor || !user) return;
     try {
       await apiReserveFloor(user, buildingId, selectedFloor, 15);
-      // Optimistic: mark reserved immediately; polling will confirm
-      const set = new Set(reservedFloorsRef.current);
-      set.add(selectedFloor);
-      reservedFloorsRef.current = set;
-      helpersRef.current._lastPaintSig = undefined;
+
+      // Optimistic: update floor doc + reserved set (include email)
+      const doc = floorDocsRef.current[selectedFloor] || {};
+      floorDocsRef.current[selectedFloor] = {
+        ...doc,
+        status: "reserved",
+        reservedBy: user.uid,
+        reservedByEmail: user.email || doc.reservedByEmail || null,
+        reservedAt: new Date().toISOString(),
+      };
+      setFloorsTick((t) => t + 1);
+
+      const next = new Set(reservedFloorsRef.current);
+      next.add(selectedFloor);
+      applyReservedSet(next);
     } catch (e) {
-      alert(e.message || "Failed to reserve.");
+      let msg = e?.message || "Failed to reserve.";
+      if (e?.status === 409 || e?.code === "ALREADY_RESERVED" || /already reserved/i.test(msg)) {
+        msg = "Someone just reserved this floor before you.";
+      } else if (e?.status === 401) {
+        msg = "Your session expired. Please sign in and try again.";
+      } else if (e?.status === 403) {
+        msg = "You are not allowed to reserve this floor.";
+      }
+      alert(msg);
     }
   };
 
@@ -454,17 +505,39 @@ const BuildingView = () => {
     if (!selectedFloor || !user) return;
     try {
       await apiReleaseFloor(user, buildingId, selectedFloor);
-      const set = new Set(reservedFloorsRef.current);
-      set.delete(selectedFloor);
-      reservedFloorsRef.current = set;
-      helpersRef.current._lastPaintSig = undefined;
+
+      // Optimistic: update floor doc + reserved set
+      floorDocsRef.current[selectedFloor] = {
+        status: "free",
+        reservedBy: null,
+        reservedByEmail: null,
+        reservedAt: null,
+        expiresAt: null,
+      };
+      setFloorsTick((t) => t + 1);
+
+      const next = new Set(reservedFloorsRef.current);
+      next.delete(selectedFloor);
+      applyReservedSet(next);
     } catch (e) {
-      alert(e.message || "Failed to unreserve.");
+      let msg = e?.message || "Failed to unreserve.";
+      if (e?.status === 403 || e?.code === "NOT_OWNER" || /Only the reserver/i.test(msg)) {
+        msg = "You can’t unreserve this floor—it’s held by another user.";
+      } else if (e?.status === 401) {
+        msg = "Your session expired. Please sign in and try again.";
+      }
+      alert(msg);
     }
   };
 
+  // Using reservedSig/floorsTick only to cause rerender; we still read from refs
   const isSelectedReserved =
     !!selectedFloor && reservedFloorsRef.current.has(selectedFloor);
+
+  // Pull current doc for the selected floor to display "Reserved by <email>"
+  const selectedDoc = selectedFloor ? floorDocsRef.current[selectedFloor] : null;
+  const showReservedInfo =
+    selectedDoc && selectedDoc.status === "reserved";
 
   return (
     <div style={{ width: "100vw", height: "100vh", position: "relative", overflow: "hidden" }}>
@@ -531,7 +604,13 @@ const BuildingView = () => {
           <div style={{ marginBottom: 10, fontSize: 14, fontWeight: 600 }}>
             Property Type
           </div>
-          <div style={{ position: "relative", marginBottom: 12 }}>
+
+          {/* Add reservedSig/floorsTick to make React re-render when reservations change */}
+          <div
+            style={{ position: "relative", marginBottom: 8 }}
+            data-reserved-sig={reservedSig}
+            data-floors-tick={floorsTick}
+          >
             <select
               value={selectedFloor}
               onChange={handleSelectFloor}
@@ -550,8 +629,7 @@ const BuildingView = () => {
               <option value="">View All</option>
               {floorOptions.map((o) => (
                 <option key={o.id} value={o.id}>
-                  {o.label}{" "}
-                  {reservedFloorsRef.current.has(o.id) ? "(Reserved)" : ""}
+                  {o.label} {reservedFloorsRef.current.has(o.id) ? "(Reserved)" : ""}
                 </option>
               ))}
             </select>
@@ -571,6 +649,13 @@ const BuildingView = () => {
             </div>
           </div>
 
+          {/* Reserved-by info (only when selected & reserved) */}
+          {selectedFloor && showReservedInfo && (
+            <div style={{ marginBottom: 12, fontSize: 13, color: "#374151" }}>
+              Reserved by <strong>{whoLabel(selectedDoc)}</strong>
+            </div>
+          )}
+
           {/* Action buttons */}
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -585,11 +670,8 @@ const BuildingView = () => {
                 borderRadius: 8,
                 fontWeight: 600,
                 cursor:
-                  !user || !selectedFloor || isSelectedReserved
-                    ? "not-allowed"
-                    : "pointer",
-                opacity:
-                  !user || !selectedFloor || isSelectedReserved ? 0.7 : 1,
+                  !user || !selectedFloor || isSelectedReserved ? "not-allowed" : "pointer",
+                opacity: !user || !selectedFloor || isSelectedReserved ? 0.7 : 1,
               }}
               title={!user ? "Login required" : ""}
             >
@@ -607,11 +689,8 @@ const BuildingView = () => {
                 borderRadius: 8,
                 fontWeight: 600,
                 cursor:
-                  !user || !selectedFloor || !isSelectedReserved
-                    ? "not-allowed"
-                    : "pointer",
-                opacity:
-                  !user || !selectedFloor || !isSelectedReserved ? 0.7 : 1,
+                  !user || !selectedFloor || !isSelectedReserved ? "not-allowed" : "pointer",
+                opacity: !user || !selectedFloor || !isSelectedReserved ? 0.7 : 1,
               }}
               title={!user ? "Login required" : ""}
             >
